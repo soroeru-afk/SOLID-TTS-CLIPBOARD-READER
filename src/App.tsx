@@ -412,6 +412,7 @@ export default function App() {
   const localAudioCtxRef = useRef<AudioContext | null>(null);
   const localAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const localAudioActiveRef = useRef<boolean>(false);
+  const localAudioPlayingRef = useRef<boolean>(false);
   const localAudioCacheRef = useRef<Map<string, Promise<ArrayBuffer>>>(new Map());
   const localEdgeErrNotifiedAtRef = useRef<number>(0);
 
@@ -426,6 +427,7 @@ export default function App() {
 
   const stopLocalEdgeAudio = () => {
     localAudioActiveRef.current = false;
+    localAudioPlayingRef.current = false;
     if (localAudioSourceRef.current) {
       try {
         localAudioSourceRef.current.onended = null;
@@ -633,8 +635,9 @@ export default function App() {
   };
 
   // アバター動画の再生・一時停止処理
-  const playAvatarVideo = () => {
+  const playAvatarVideo = (force = false) => {
     if (!vidSyncEnabled) return;
+    if (!force && activeVoiceRef.current?.localEdgeId && !localAudioPlayingRef.current) return;
     const vid = videoRef.current;
     if (vid) {
       vid.muted = true;
@@ -1163,6 +1166,7 @@ export default function App() {
     if (gen !== ttsGeneration.current) return;
     if (!speechQueue.current.length) {
       localAudioActiveRef.current = false;
+      localAudioPlayingRef.current = false;
       currentChunkItem.current = null;
       currentChunkCharIndex.current = 0;
       setActiveSpeakLineIdx(null);
@@ -1261,12 +1265,14 @@ export default function App() {
           };
 
           setActiveSpeakLineIdx(item.lineIdx);
+          localAudioPlayingRef.current = true;
           srcNode.start(0, trimSec);
-          playAvatarVideo();
+          playAvatarVideo(true);
         })
         .catch((err) => {
           if (gen !== ttsGeneration.current) return;
           localAudioActiveRef.current = false;
+          localAudioPlayingRef.current = false;
           pauseAvatarVideo();
           setStatus("待機中");
           setActiveSpeakLineIdx(null);
