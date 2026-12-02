@@ -334,8 +334,9 @@ export default function App() {
   };
 
   const [textToRead, setTextToRead] = useState("");
-  const [voices, setVoices] = useState<AppVoice[]>(LOCAL_EDGE_VOICES);
+  const [voices, setVoices] = useState<AppVoice[]>([]);
   const [selectedVoiceIdx, setSelectedVoiceIdx] = useState<number>(0);
+  const voicesLoadedRef = useRef<boolean>(false);
 
   // Presets state
   const [currentPreset, setCurrentPreset] = useState(() => localStorage.getItem("aist-tts-preset-active") || "A");
@@ -793,6 +794,7 @@ export default function App() {
   }, [currentPreset, vidSlot]);
 
   useEffect(() => {
+    if (!voicesLoadedRef.current) return;
     if (voices[selectedVoiceIdx]) {
       localStorage.setItem(`solid-tts-slot-${vidSlot}-voice`, voices[selectedVoiceIdx].name);
     }
@@ -933,6 +935,7 @@ export default function App() {
 
   // Sync selected voice name to preset
   useEffect(() => {
+    if (!voicesLoadedRef.current) return;
     if (voices[selectedVoiceIdx]) {
       const prefix = `aist-tts-preset-${currentPreset.toLowerCase()}-`;
       localStorage.setItem(prefix + "voice", voices[selectedVoiceIdx].name);
@@ -978,6 +981,7 @@ export default function App() {
       if (jaVoices[idx]) {
         activeVoiceRef.current = jaVoices[idx];
       }
+      voicesLoadedRef.current = true;
     };
 
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
