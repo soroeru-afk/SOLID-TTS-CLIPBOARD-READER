@@ -30,6 +30,19 @@ const MIN_WINDOW_SIZES: Record<"video" | "mini", { width: number; height: number
   mini: { width: 300, height: 350 }
 };
 
+// ローカル Edge-TTS サーバー連携（Chrome用 七海・啓太ボイス）
+const LOCAL_EDGE_TTS_URL = "http://127.0.0.1:5055/tts";
+export interface AppVoice {
+  name: string;
+  lang: string;
+  localEdgeId?: string;
+  nativeVoice?: SpeechSynthesisVoice;
+}
+const LOCAL_EDGE_VOICES: AppVoice[] = [
+  { name: "★ [ローカル] Microsoft Nanami (七海 / Chrome対応)", lang: "ja-JP", localEdgeId: "ja-JP-NanamiNeural" },
+  { name: "★ [ローカル] Microsoft Keita (啓太 / Chrome対応)", lang: "ja-JP", localEdgeId: "ja-JP-KeitaNeural" }
+];
+
 // ボイス推奨初期値（カオルさま添付画像の各パラメータに完全準拠）
 export interface VoiceDefaultConfig {
   speed: number;
@@ -38,6 +51,9 @@ export interface VoiceDefaultConfig {
 }
 
 export const VOICE_DEFAULT_PRESETS: { pattern: RegExp; config: VoiceDefaultConfig }[] = [
+  // 0. ローカル Edge-TTS (Chrome対応 七海 / 啓太)
+  { pattern: /\[ローカル\].*nanami/i, config: { speed: 1.25, pitch: 1.2, volume: 80 } },
+  { pattern: /\[ローカル\].*keita/i, config: { speed: 1.15, pitch: 0.5, volume: 100 } },
   // 1. Microsoft Ichiro (スロット1標準) -> 話速: 2.0x, ピッチ: 1.0x, 音量: 100%
   { pattern: /ichiro/i, config: { speed: 2.0, pitch: 1.0, volume: 100 } },
   // 2. Microsoft Haruka (スロット2標準) -> 話速: 1.9x, ピッチ: 1.1x, 音量: 85%
@@ -67,14 +83,16 @@ export const DEFAULT_SLOT_CONFIGS: { voicePattern: RegExp; config: VoiceDefaultC
   { voicePattern: /ichiro/i, config: { speed: 2.0, pitch: 1.0, volume: 100 } },
   // スロット 2 (idx 1): Microsoft Haruka (1.9x / 1.1x / 85%)
   { voicePattern: /haruka/i, config: { speed: 1.9, pitch: 1.1, volume: 85 } },
-  // スロット 3 (idx 2): Microsoft Sayaka / Ayumi / Google (1.9x / 1.1x / 85%)
-  { voicePattern: /sayaka|ayumi|google/i, config: { speed: 1.9, pitch: 1.1, volume: 85 } }
+  // スロット 3 (idx 2): ローカル七海 / Sayaka / Ayumi / Google
+  { voicePattern: /\[ローカル\].*nanami|sayaka|ayumi|google/i, config: { speed: 1.25, pitch: 1.2, volume: 80 } },
+  // スロット 4 (idx 3): ローカル啓太 / Ichiro
+  { voicePattern: /\[ローカル\].*keita|ichiro/i, config: { speed: 1.15, pitch: 0.5, volume: 100 } }
 ];
 
-// IndexedDB for Avatar Videos (3 Slots)
+// IndexedDB for Avatar Videos (4 Slots)
 const TTS_VID_DB_NAME = "solidTtsVideoDB";
 const TTS_VID_STORE = "videos";
-const VID_SLOT_COUNT = 3;
+const VID_SLOT_COUNT = 4;
 const vidSlotDbKey = (n: number) => `tts_vid_slot_blob_${n}`;
 
 const openVidDB = (): Promise<IDBDatabase> =>
@@ -316,7 +334,7 @@ export default function App() {
   };
 
   const [textToRead, setTextToRead] = useState("");
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voices, setVoices] = useState<AppVoice[]>(LOCAL_EDGE_VOICES);
   const [selectedVoiceIdx, setSelectedVoiceIdx] = useState<number>(0);
 
   // Presets state
@@ -390,7 +408,48 @@ export default function App() {
   const currentChunkCharIndex = useRef<number>(0);
 
   // 常に最新の発声設定を保持するRef（クロージャや非同期Stateラグによる先祖返りを100%防止）
-  const activeVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+  const activeVoiceRef = useRef<AppVoice | null>(null);
+  const localAudioCtxRef = useRef<AudioContext | null>(null);
+  const localAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const localAudioActiveRef = useRef<boolean>(false);
+  const localAudioCacheRef = useRef<Map<string, Promise<ArrayBuffer>>>(new Map());
+  const localEdgeErrNotifiedAtRef = useRef<number>(0);
+
+  const getLocalAudioCtx = () => {
+    const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctx) return null;
+    if (!localAudioCtxRef.current || localAudioCtxRef.current.state === "closed") {
+      localAudioCtxRef.current = new Ctx();
+    }
+    return localAudioCtxRef.current;
+  };
+
+  const stopLocalEdgeAudio = () => {
+    localAudioActiveRef.current = false;
+    if (localAudioSourceRef.current) {
+      try {
+        localAudioSourceRef.current.onended = null;
+        localAudioSourceRef.current.stop();
+        localAudioSourceRef.current.disconnect();
+      } catch (e) {}
+      localAudioSourceRef.current = null;
+    }
+    localAudioCacheRef.current.clear();
+  };
+
+  const fetchLocalEdgeTtsBuf = async (text: string, voiceId: string, rateVal: number, pitchVal: number): Promise<ArrayBuffer> => {
+    const ratePct = Math.max(-50, Math.min(100, Math.round((rateVal - 1.0) * 100)));
+    const rateStr = (ratePct >= 0 ? "+" : "") + ratePct + "%";
+    const pitchHz = Math.max(-40, Math.min(40, Math.round((pitchVal - 1.0) * 40)));
+    const pitchStr = (pitchHz >= 0 ? "+" : "") + pitchHz + "Hz";
+    const res = await fetch(LOCAL_EDGE_TTS_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice: voiceId, rate: rateStr, pitch: pitchStr })
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.arrayBuffer();
+  };
   const activeSpeedRef = useRef<number>(speed);
   const activePitchRef = useRef<number>(pitch);
   const activeVolumeRef = useRef<number>(volume);
@@ -448,7 +507,7 @@ export default function App() {
   };
 
   const [slotNames, setSlotNames] = useState<string[]>(() => {
-    return [0, 1, 2].map((idx) => {
+    return [0, 1, 2, 3].map((idx) => {
       const raw = localStorage.getItem(`solid-tts-slot-${idx}-name`);
       if (raw) {
         const cleaned = stripEmojis(raw);
@@ -631,6 +690,7 @@ export default function App() {
 
       // 音声を瞬時カット
       ttsGeneration.current++;
+      stopLocalEdgeAudio();
       window.speechSynthesis.cancel();
     } else {
       pauseAvatarVideo();
@@ -654,7 +714,7 @@ export default function App() {
     const slotDef = DEFAULT_SLOT_CONFIGS[idx]?.config || { speed: 2.0, pitch: 1.0, volume: 100 };
     const savedVoice = localStorage.getItem(`solid-tts-slot-${idx}-voice`);
 
-    let nextVoice: SpeechSynthesisVoice | undefined;
+    let nextVoice: AppVoice | undefined;
     if (savedVoice && voices.length > 0) {
       const vIdx = voices.findIndex((v) => v.name === savedVoice);
       if (vIdx >= 0) {
@@ -879,11 +939,13 @@ export default function App() {
   // Load voices list
   useEffect(() => {
     const loadVoicesList = () => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-      const all = window.speechSynthesis.getVoices();
-      if (!all || all.length === 0) return;
-      let jaVoices = all.filter((v) => /ja|JP/i.test(v.lang));
-      if (!jaVoices.length) jaVoices = all;
+      const all = typeof window !== "undefined" && "speechSynthesis" in window ? window.speechSynthesis.getVoices() : [];
+      let jaNative = (all || []).filter((v) => /ja|JP/i.test(v.lang));
+      if (!jaNative.length) jaNative = all || [];
+      const jaVoices: AppVoice[] = [
+        ...LOCAL_EDGE_VOICES,
+        ...jaNative.map((v) => ({ name: v.name, lang: v.lang, nativeVoice: v }))
+      ];
       setVoices(jaVoices);
 
       const curSlot = parseInt(localStorage.getItem("solid-tts-vid-slot") || "0");
@@ -1073,11 +1135,11 @@ export default function App() {
   useEffect(() => {
     const watcher = setInterval(() => {
       if (status === "再生中" && !isPaused) {
-        if (!window.speechSynthesis.speaking && !speechQueue.current.length) {
+        if (!window.speechSynthesis.speaking && !localAudioActiveRef.current && !speechQueue.current.length) {
           setStatus("待機中");
           setActiveSpeakLineIdx(null);
           pauseAvatarVideo();
-        } else if (window.speechSynthesis.speaking) {
+        } else if (window.speechSynthesis.speaking && !localAudioActiveRef.current) {
           // Chrome 15s pause bug workaround
           window.speechSynthesis.pause();
           window.speechSynthesis.resume();
@@ -1100,6 +1162,7 @@ export default function App() {
   const playNextChunk = (gen: number) => {
     if (gen !== ttsGeneration.current) return;
     if (!speechQueue.current.length) {
+      localAudioActiveRef.current = false;
       currentChunkItem.current = null;
       currentChunkCharIndex.current = 0;
       setActiveSpeakLineIdx(null);
@@ -1112,12 +1175,118 @@ export default function App() {
     currentChunkCharIndex.current = 0;
     setActiveSpeakLineIdx(item.lineIdx);
 
-    const utter = new SpeechSynthesisUtterance(item.text);
-
     // 常に最新のアクティブ設定（Ref）を参照！クロージャやState更新ラグの影響を一切受けず、最後まで確実に維持！
     const selectedVoice = activeVoiceRef.current || voices[selectedVoiceIdx];
-    if (selectedVoice) {
-      utter.voice = selectedVoice;
+
+    if (selectedVoice?.localEdgeId) {
+      const localVoiceId = selectedVoice.localEdgeId;
+      const rateVal = activeSpeedRef.current;
+      const pitchVal = activePitchRef.current;
+      const volVal = Math.min(Math.max(activeVolumeRef.current / 100, 0), 1.0);
+      localAudioActiveRef.current = true;
+
+      const ctx = getLocalAudioCtx();
+      if (ctx && ctx.state === "suspended") {
+        try { ctx.resume(); } catch (e) {}
+      }
+
+      const cacheKey = `${gen}:${item.text}`;
+      const bufPromise = localAudioCacheRef.current.has(cacheKey)
+        ? localAudioCacheRef.current.get(cacheKey)!
+        : fetchLocalEdgeTtsBuf(item.text, localVoiceId, rateVal, pitchVal);
+      localAudioCacheRef.current.delete(cacheKey);
+
+      // 次のチャンクを裏で先行プリフェッチして文間の途切れを最小化
+      if (speechQueue.current.length > 0) {
+        const nextItem = speechQueue.current[0];
+        const nextKey = `${gen}:${nextItem.text}`;
+        if (!localAudioCacheRef.current.has(nextKey)) {
+          const pNext = fetchLocalEdgeTtsBuf(nextItem.text, localVoiceId, rateVal, pitchVal);
+          pNext.catch(() => {});
+          localAudioCacheRef.current.set(nextKey, pNext);
+        }
+      }
+
+      bufPromise
+        .then(async (arrBuf) => {
+          if (gen !== ttsGeneration.current) return;
+          const actx = getLocalAudioCtx();
+          if (!actx) {
+            playNextChunk(gen);
+            return;
+          }
+          if (actx.state === "suspended") {
+            try { await actx.resume(); } catch (e) {}
+          }
+          if (gen !== ttsGeneration.current) return;
+          const audioBuf = await actx.decodeAudioData(arrBuf.slice(0));
+          if (gen !== ttsGeneration.current) return;
+
+          if (localAudioSourceRef.current) {
+            try {
+              localAudioSourceRef.current.onended = null;
+              localAudioSourceRef.current.stop();
+              localAudioSourceRef.current.disconnect();
+            } catch (e) {}
+          }
+          const srcNode = actx.createBufferSource();
+          srcNode.buffer = audioBuf;
+          const gainNode = actx.createGain();
+          gainNode.gain.value = volVal;
+          srcNode.connect(gainNode);
+          gainNode.connect(actx.destination);
+          localAudioSourceRef.current = srcNode;
+
+          // MP3先頭の無音パディングを自動カットして声の始まりと口パク動画を完全同期
+          let trimSec = 0;
+          try {
+            const ch0 = audioBuf.getChannelData(0);
+            const sr = audioBuf.sampleRate || 24000;
+            const maxScan = Math.min(ch0.length, Math.floor(sr * 0.6));
+            for (let si = 0; si < maxScan; si++) {
+              if (Math.abs(ch0[si]) > 0.008) {
+                trimSec = Math.max(0, si / sr - 0.015);
+                break;
+              }
+            }
+          } catch (e) {}
+
+          srcNode.onended = () => {
+            if (localAudioSourceRef.current === srcNode) {
+              localAudioSourceRef.current = null;
+            }
+            if (gen === ttsGeneration.current) {
+              playNextChunk(gen);
+            }
+          };
+
+          setActiveSpeakLineIdx(item.lineIdx);
+          srcNode.start(0, trimSec);
+          playAvatarVideo();
+        })
+        .catch((err) => {
+          if (gen !== ttsGeneration.current) return;
+          localAudioActiveRef.current = false;
+          pauseAvatarVideo();
+          setStatus("待機中");
+          setActiveSpeakLineIdx(null);
+          const now = Date.now();
+          if (now - localEdgeErrNotifiedAtRef.current > 8000) {
+            localEdgeErrNotifiedAtRef.current = now;
+            alert(
+              "ローカル音声サーバー（ポート 5055）に接続できませんでした。\n" +
+                "C:\\Users\\soroe\\A-App\\EdgeTTS_LocalServer\\起動.vbs を実行してから再度お試しください。\n(" +
+                (err && err.message ? err.message : "通信エラー") +
+                ")"
+            );
+          }
+        });
+      return;
+    }
+
+    const utter = new SpeechSynthesisUtterance(item.text);
+    if (selectedVoice?.nativeVoice) {
+      utter.voice = selectedVoice.nativeVoice;
       utter.lang = selectedVoice.lang || "ja-JP";
     } else {
       utter.lang = "ja-JP";
@@ -1177,6 +1346,7 @@ export default function App() {
     ttsGeneration.current++;
     const gen = ttsGeneration.current;
 
+    stopLocalEdgeAudio();
     try {
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         if (window.speechSynthesis.paused) {
@@ -1186,22 +1356,41 @@ export default function App() {
       }
     } catch (e) {}
 
+    const activeV = activeVoiceRef.current || voices[selectedVoiceIdx];
+    const isLocalEdge = !!activeV?.localEdgeId;
+
+    // ローカルEdge-TTS時は初回チャンクだけ短めに切り出して初動を高速化
+    if (isLocalEdge && chunks[0].text.length > 36) {
+      const t0 = chunks[0].text;
+      const m = t0.slice(10, 40).match(/[、。,．！？!?]/);
+      const cut = m ? 10 + (m.index ?? 0) + 1 : 28;
+      if (cut > 8 && cut < t0.length - 6) {
+        const head = { text: t0.slice(0, cut).trim(), lineIdx: chunks[0].lineIdx };
+        const tail = { text: t0.slice(cut).trim(), lineIdx: chunks[0].lineIdx };
+        if (head.text && tail.text) chunks.splice(0, 1, head, tail);
+      }
+    }
+
     speechQueue.current = chunks;
     setActiveSpeakLineIdx(chunks[0].lineIdx);
     setStatus("再生中");
     setIsPaused(false);
 
-    // 発声開始と同時に動画再生始動！
-    playAvatarVideo();
-
-    setTimeout(() => {
-      try {
-        if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
-        }
-      } catch (e) {}
+    if (isLocalEdge) {
+      pauseAvatarVideo();
       playNextChunk(gen);
-    }, 50);
+    } else {
+      // 発声開始と同時に動画再生始動！
+      playAvatarVideo();
+      setTimeout(() => {
+        try {
+          if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch (e) {}
+        playNextChunk(gen);
+      }, 50);
+    }
   };
 
   const stopSpeaking = () => {
@@ -1211,6 +1400,7 @@ export default function App() {
       setIsExtractingUrl(false);
     }
     ttsGeneration.current++;
+    stopLocalEdgeAudio();
     window.speechSynthesis.cancel();
     speechQueue.current = [];
     currentChunkItem.current = null;
@@ -1229,11 +1419,13 @@ export default function App() {
       // ── 再開 ──
       setIsPaused(false);
       setStatus("再生中");
-      playAvatarVideo();
+      const activeV = activeVoiceRef.current || voices[selectedVoiceIdx];
+      if (!activeV?.localEdgeId) playAvatarVideo();
 
       ttsGeneration.current++;
       const gen = ttsGeneration.current;
-      setTimeout(() => playNextChunk(gen), 40);
+      if (activeV?.localEdgeId) playNextChunk(gen);
+      else setTimeout(() => playNextChunk(gen), 40);
     } else {
       // ── 一時停止（0ms 即時消音＆即時動画停止） ──
       pauseAvatarVideo();
@@ -1254,6 +1446,7 @@ export default function App() {
 
       // 世代を進めてコールバックを即時遮断し、cancel() で音声を瞬時にカット
       ttsGeneration.current++;
+      stopLocalEdgeAudio();
       window.speechSynthesis.cancel();
     }
   };
@@ -1473,7 +1666,7 @@ export default function App() {
 
       {/* ── 最上部キャラクタースロット切替タブ（カオルさまご要望機能） ── */}
       <div className="tabs-container">
-        {[0, 1, 2].map((idx) => (
+        {[0, 1, 2, 3].map((idx) => (
           <button
             key={idx}
             onClick={() => switchCharacterSlot(idx)}
@@ -1993,13 +2186,13 @@ export default function App() {
                 <div className="setting-row">
                   <div className="setting-label-row">
                     <span>話速</span>
-                    <span>{speed.toFixed(1)}x</span>
+                    <span>{speed.toFixed(2)}x</span>
                   </div>
                   <input
                     type="range"
                     min="0.5"
                     max="3.0"
-                    step="0.1"
+                    step="0.05"
                     value={speed}
                     onChange={(e) => setSpeed(parseFloat(e.target.value))}
                   />
@@ -2097,7 +2290,7 @@ export default function App() {
                     <span style={{ fontWeight: "bold" }}>{slotNames[vidSlot]}</span>
                   </div>
                   <div className="slot-grid">
-                    {[0, 1, 2].map((i) => (
+                    {[0, 1, 2, 3].map((i) => (
                       <button
                         key={i}
                         onClick={() => switchCharacterSlot(i)}
