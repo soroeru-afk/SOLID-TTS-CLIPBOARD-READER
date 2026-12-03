@@ -665,12 +665,22 @@ input[type="range"]::-moz-range-thumb {
   object-position: top center;
 }
 
+.avatar-video-element.fit {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  object-position: center center;
+}
+
 .avatar-size-bar {
   position: absolute;
   top: 6px;
   right: 6px;
   z-index: 10;
   display: flex;
+  align-items: center;
   gap: 4px;
 }
 
@@ -684,12 +694,50 @@ input[type="range"]::-moz-range-thumb {
   font-weight: bold;
   cursor: pointer;
   backdrop-filter: blur(4px);
-  transition: background 0.2s;
+  transition: background 0.2s, color 0.2s;
+  white-space: nowrap;
 }
 
 .btn-size-toggle:hover {
   background: rgba(0, 0, 0, 0.85);
   border-color: rgba(255, 255, 255, 0.6);
+}
+
+.size-mode-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+.size-mode-group .btn-size-toggle {
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  padding: 3px 7px;
+  backdrop-filter: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.size-mode-group .btn-size-toggle:last-child {
+  border-right: none;
+}
+
+.size-mode-group .btn-size-toggle:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.size-mode-group .btn-size-toggle.active {
+  background: #ffffff;
+  color: #111111;
 }
 
 .slot-grid {

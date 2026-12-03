@@ -491,16 +491,15 @@ export default function App() {
 
   const [vidSpeed, setVidSpeed] = useState(() => getSlotVidSpeed(vidSlot));
   const [vidHeight, setVidHeight] = useState(() => parseInt(localStorage.getItem("solid-tts-vid-height") || "340")); // デフォルト標準340px
-  const [vidMode, setVidMode] = useState<"normal" | "expanded">(() => {
-    return (localStorage.getItem("solid-tts-vid-mode") as "normal" | "expanded") || "normal";
+  const [vidMode, setVidMode] = useState<"normal" | "expanded" | "fit">(() => {
+    const saved = localStorage.getItem("solid-tts-vid-mode");
+    if (saved === "normal" || saved === "expanded" || saved === "fit") return saved;
+    return "normal";
   });
 
-  const toggleVidMode = () => {
-    setVidMode((prev) => {
-      const next = prev === "normal" ? "expanded" : "normal";
-      localStorage.setItem("solid-tts-vid-mode", next);
-      return next;
-    });
+  const changeVidMode = (mode: "normal" | "expanded" | "fit") => {
+    setVidMode(mode);
+    localStorage.setItem("solid-tts-vid-mode", mode);
   };
   const stripEmojis = (str: string) => {
     return str
@@ -1719,7 +1718,7 @@ export default function App() {
             className="avatar-video-wrapper"
             style={{
               backgroundColor: vidBgColor === "white" ? "#ffffff" : "#000000",
-              maxHeight: vidMode === "expanded" ? "100%" : `${vidHeight}px`,
+              maxHeight: vidMode === "normal" ? `${vidHeight}px` : "100%",
               height: "100%",
               width: "100%"
             }}
@@ -1742,7 +1741,7 @@ export default function App() {
               }}
               title="クリックで一時停止 / 再生"
             />
-            {/* 右上ノーマル ↔ 拡大 切り替え ＆ 帯色切り替えボタン */}
+            {/* 右上 帯色切り替え ＆ 動画サイズモード（ノーマル / 拡大 / 追従）切り替え */}
             <div className="avatar-size-bar">
               <button
                 onClick={() => handleVidBgChange(vidBgColor === "black" ? "white" : "black")}
@@ -1752,14 +1751,29 @@ export default function App() {
               >
                 {vidBgColor === "black" ? "帯: 黒" : "帯: 白"}
               </button>
-              <button
-                onClick={toggleVidMode}
-                className="btn-size-toggle"
-                title={vidMode === "expanded" ? "ノーマル表示に戻す" : "拡大表示(横幅フィット＆全体表示)に切替"}
-              >
-                {vidMode === "expanded" ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-                {vidMode === "expanded" ? "ノーマル" : "拡大"}
-              </button>
+              <div className="size-mode-group" role="group" aria-label="動画サイズモード">
+                <button
+                  onClick={() => changeVidMode("normal")}
+                  className={`btn-size-toggle ${vidMode === "normal" ? "active" : ""}`}
+                  title="ノーマル表示 (高さ上限340px)"
+                >
+                  ノーマル
+                </button>
+                <button
+                  onClick={() => changeVidMode("expanded")}
+                  className={`btn-size-toggle ${vidMode === "expanded" ? "active" : ""}`}
+                  title="拡大表示 (横幅フィット・上下トリミング)"
+                >
+                  拡大
+                </button>
+                <button
+                  onClick={() => changeVidMode("fit")}
+                  className={`btn-size-toggle ${vidMode === "fit" ? "active" : ""}`}
+                  title="高さ追従表示 (ウィンドウ下端を上に縮めると動画全体が追従縮小)"
+                >
+                  追従
+                </button>
+              </div>
             </div>
           </div>
         ) : (
