@@ -53,7 +53,7 @@ export interface VoiceDefaultConfig {
 export const VOICE_DEFAULT_PRESETS: { pattern: RegExp; config: VoiceDefaultConfig }[] = [
   // 0. ローカル Edge-TTS (Chrome対応 七海 / 啓太)
   { pattern: /\[ローカル\].*nanami/i, config: { speed: 1.25, pitch: 1.2, volume: 80 } },
-  { pattern: /\[ローカル\].*keita/i, config: { speed: 1.15, pitch: 0.5, volume: 100 } },
+  { pattern: /\[ローカル\].*keita/i, config: { speed: 1.25, pitch: 1.1, volume: 100 } },
   // 1. Microsoft Ichiro (スロット1標準) -> 話速: 2.0x, ピッチ: 1.0x, 音量: 100%
   { pattern: /ichiro/i, config: { speed: 2.0, pitch: 1.0, volume: 100 } },
   // 2. Microsoft Haruka (スロット2標準) -> 話速: 1.9x, ピッチ: 1.1x, 音量: 85%
@@ -86,7 +86,7 @@ export const DEFAULT_SLOT_CONFIGS: { voicePattern: RegExp; config: VoiceDefaultC
   // スロット 3 (idx 2): ローカル七海 / Sayaka / Ayumi / Google
   { voicePattern: /\[ローカル\].*nanami|sayaka|ayumi|google/i, config: { speed: 1.25, pitch: 1.2, volume: 80 } },
   // スロット 4 (idx 3): ローカル啓太 / Ichiro
-  { voicePattern: /\[ローカル\].*keita|ichiro/i, config: { speed: 1.15, pitch: 0.5, volume: 100 } }
+  { voicePattern: /\[ローカル\].*keita|ichiro/i, config: { speed: 1.25, pitch: 1.1, volume: 100 } }
 ];
 
 // IndexedDB for Avatar Videos (4 Slots)
@@ -404,9 +404,10 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const ttsGeneration = useRef(0);
-  const speechQueue = useRef<{ text: string; lineIdx: number }[]>([]);
-  const currentChunkItem = useRef<{ text: string; lineIdx: number } | null>(null);
+  const speechQueue = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[] }[]>([]);
+  const currentChunkItem = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[] } | null>(null);
   const currentChunkCharIndex = useRef<number>(0);
+  const chunkUidRef = useRef<number>(0);
 
   // 常に最新の発声設定を保持するRef（クロージャや非同期Stateラグによる先祖返りを100%防止）
   const activeVoiceRef = useRef<AppVoice | null>(null);
@@ -416,6 +417,12 @@ export default function App() {
   const localAudioPlayingRef = useRef<boolean>(false);
   const localAudioCacheRef = useRef<Map<string, Promise<ArrayBuffer>>>(new Map());
   const localEdgeErrNotifiedAtRef = useRef<number>(0);
+  const localLineTimersRef = useRef<number[]>([]);
+
+  const clearLocalLineTimers = () => {
+    localLineTimersRef.current.forEach((id) => window.clearTimeout(id));
+    localLineTimersRef.current = [];
+  };
 
   const getLocalAudioCtx = () => {
     const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
@@ -429,6 +436,7 @@ export default function App() {
   const stopLocalEdgeAudio = () => {
     localAudioActiveRef.current = false;
     localAudioPlayingRef.current = false;
+    clearLocalLineTimers();
     if (localAudioSourceRef.current) {
       try {
         localAudioSourceRef.current.onended = null;
@@ -1130,6 +1138,121 @@ export default function App() {
     return result;
   };
 
+  // ローカル Edge-TTS（七海・啓太）用：1つ目は約35文字で即発声、2つ目以降は最大280文字でまとめて通信回数・無音余白を大幅削減
+  const buildLocalEdgeChunks = (
+    text: string,
+    startLineIdx = 0
+  ): { text: string; lineIdx: number; uid: number; lineMarks?: { lineIdx: number; ratio: number }[] }[] => {
+    const rawLines = text.split(/\r?\n/);
+    const safeStart = Math.max(0, Math.min(startLineIdx, Math.max(0, rawLines.length - 1)));
+    const pendingLines: { text: string; lineIdx: number }[] = [];
+    for (let i = safeStart; i < rawLines.length; i++) {
+      const trimmed = rawLines[i].trim();
+      if (trimmed) {
+        pendingLines.push({ text: trimmed, lineIdx: i });
+      }
+    }
+    if (!pendingLines.length) return [];
+
+    const result: { text: string; lineIdx: number; uid: number; lineMarks?: { lineIdx: number; ratio: number }[] }[] = [];
+
+    // 1つ目のチャンク：約35文字以内で即座に発声開始
+    const first = pendingLines[0];
+    if (first.text.length > 36) {
+      const m = first.text.slice(10, 40).match(/[、。,．！？!?]/);
+      const cut = m ? 10 + (m.index ?? 0) + 1 : 28;
+      if (cut > 8 && cut < first.text.length - 6) {
+        const headText = first.text.slice(0, cut).trim();
+        const tailText = first.text.slice(cut).trim();
+        if (headText && tailText) {
+          result.push({ text: headText, lineIdx: first.lineIdx, uid: ++chunkUidRef.current });
+          pendingLines[0] = { text: tailText, lineIdx: first.lineIdx };
+        } else {
+          pendingLines.shift();
+          result.push({ text: first.text, lineIdx: first.lineIdx, uid: ++chunkUidRef.current });
+        }
+      } else {
+        pendingLines.shift();
+        result.push({ text: first.text, lineIdx: first.lineIdx, uid: ++chunkUidRef.current });
+      }
+    } else {
+      pendingLines.shift();
+      const firstParts: { text: string; lineIdx: number }[] = [first];
+      let firstLen = first.text.length;
+      while (pendingLines.length > 0 && firstLen < 16 && firstLen + 1 + pendingLines[0].text.length <= 36) {
+        const nextL = pendingLines.shift()!;
+        firstParts.push(nextL);
+        firstLen += 1 + nextL.text.length;
+      }
+      const firstJoined = firstParts.map((p) => p.text).join("\n");
+      const firstMarks: { lineIdx: number; ratio: number }[] = [];
+      if (firstParts.length > 1) {
+        let off = 0;
+        for (const p of firstParts) {
+          firstMarks.push({ lineIdx: p.lineIdx, ratio: off / firstJoined.length });
+          off += p.text.length + 1;
+        }
+      }
+      result.push({
+        text: firstJoined,
+        lineIdx: firstParts[0].lineIdx,
+        uid: ++chunkUidRef.current,
+        ...(firstMarks.length > 1 ? { lineMarks: firstMarks } : {})
+      });
+    }
+
+    // 2つ目以降：最大280文字まで複数文・複数行をまとめて送信（読点「、」での細切れなし）
+    const LOCAL_MAX_LEN = 280;
+    const segments: { text: string; lineIdx: number }[] = [];
+    for (const line of pendingLines) {
+      if (line.text.length <= LOCAL_MAX_LEN) {
+        segments.push(line);
+      } else {
+        const splitParts = splitLineIntoChunks(line.text, LOCAL_MAX_LEN);
+        for (const sp of splitParts) {
+          segments.push({ text: sp, lineIdx: line.lineIdx });
+        }
+      }
+    }
+
+    let bufParts: { text: string; lineIdx: number }[] = [];
+    let bufLen = 0;
+    const flushBuf = () => {
+      if (!bufParts.length) return;
+      const mergedText = bufParts.map((p) => p.text).join("\n");
+      const lineMarks: { lineIdx: number; ratio: number }[] = [];
+      let off = 0;
+      let lastLineIdx = -1;
+      for (const p of bufParts) {
+        if (p.lineIdx !== lastLineIdx) {
+          lineMarks.push({ lineIdx: p.lineIdx, ratio: mergedText.length > 0 ? off / mergedText.length : 0 });
+          lastLineIdx = p.lineIdx;
+        }
+        off += p.text.length + 1;
+      }
+      result.push({
+        text: mergedText,
+        lineIdx: bufParts[0].lineIdx,
+        uid: ++chunkUidRef.current,
+        ...(lineMarks.length > 1 ? { lineMarks } : {})
+      });
+      bufParts = [];
+      bufLen = 0;
+    };
+
+    for (const seg of segments) {
+      const addLen = bufParts.length > 0 ? 1 + seg.text.length : seg.text.length;
+      if (bufParts.length > 0 && bufLen + addLen > LOCAL_MAX_LEN) {
+        flushBuf();
+      }
+      bufParts.push(seg);
+      bufLen += (bufParts.length > 1 ? 1 : 0) + seg.text.length;
+    }
+    flushBuf();
+
+    return result;
+  };
+
   // 読み上げ中の行が切り替わったらプレビュー内で自動追従スクロール
   useEffect(() => {
     if (activeSpeakLineIdx !== null && drawerMode === "text" && textViewMode === "preview" && activeLineRef.current) {
@@ -1197,16 +1320,20 @@ export default function App() {
         try { ctx.resume(); } catch (e) {}
       }
 
-      const cacheKey = `${gen}:${item.text}`;
+      const makeCacheKey = (c: { text: string; uid?: number }) =>
+        `${gen}:${localVoiceId}:${rateVal}:${pitchVal}:${c.uid ?? "x"}:${c.text}`;
+
+      const cacheKey = makeCacheKey(item);
       const bufPromise = localAudioCacheRef.current.has(cacheKey)
         ? localAudioCacheRef.current.get(cacheKey)!
         : fetchLocalEdgeTtsBuf(item.text, localVoiceId, rateVal, pitchVal);
       localAudioCacheRef.current.delete(cacheKey);
 
-      // 次のチャンクを裏で先行プリフェッチして文間の途切れを最小化
-      if (speechQueue.current.length > 0) {
-        const nextItem = speechQueue.current[0];
-        const nextKey = `${gen}:${nextItem.text}`;
+      // 次の3チャンクまで並列プリフェッチして通信待ちの無音を解消
+      const PREFETCH_AHEAD = 3;
+      const prefetchTargets = speechQueue.current.slice(0, PREFETCH_AHEAD);
+      for (const nextItem of prefetchTargets) {
+        const nextKey = makeCacheKey(nextItem);
         if (!localAudioCacheRef.current.has(nextKey)) {
           const pNext = fetchLocalEdgeTtsBuf(nextItem.text, localVoiceId, rateVal, pitchVal);
           pNext.catch(() => {});
@@ -1229,6 +1356,7 @@ export default function App() {
           const audioBuf = await actx.decodeAudioData(arrBuf.slice(0));
           if (gen !== ttsGeneration.current) return;
 
+          clearLocalLineTimers();
           if (localAudioSourceRef.current) {
             try {
               localAudioSourceRef.current.onended = null;
@@ -1244,21 +1372,53 @@ export default function App() {
           gainNode.connect(actx.destination);
           localAudioSourceRef.current = srcNode;
 
-          // MP3先頭の無音パディングを自動カットして声の始まりと口パク動画を完全同期
-          let trimSec = 0;
+          // MP3先頭・末尾の両方の無音余白（先頭約0.08s・末尾約0.45s）を波形から自動カット
+          let trimStartSec = 0;
+          let playDurationSec: number | undefined = undefined;
+          let hasSpeechSignal = true;
           try {
             const ch0 = audioBuf.getChannelData(0);
             const sr = audioBuf.sampleRate || 24000;
-            const maxScan = Math.min(ch0.length, Math.floor(sr * 0.6));
-            for (let si = 0; si < maxScan; si++) {
-              if (Math.abs(ch0[si]) > 0.008) {
-                trimSec = Math.max(0, si / sr - 0.015);
+            const totalSamples = ch0.length;
+            const totalDur = audioBuf.duration;
+            const threshold = 0.008;
+
+            let firstIdx = -1;
+            for (let si = 0; si < totalSamples; si++) {
+              if (Math.abs(ch0[si]) > threshold) {
+                firstIdx = si;
                 break;
               }
             }
+
+            if (firstIdx < 0) {
+              hasSpeechSignal = false;
+            } else {
+              let lastIdx = firstIdx;
+              for (let ei = totalSamples - 1; ei >= firstIdx; ei--) {
+                if (Math.abs(ch0[ei]) > threshold) {
+                  lastIdx = ei;
+                  break;
+                }
+              }
+              trimStartSec = Math.max(0, firstIdx / sr - 0.015);
+              const trimEndSec = Math.min(totalDur, (lastIdx + 1) / sr + 0.04);
+              playDurationSec = Math.max(0.03, Math.min(totalDur - trimStartSec, trimEndSec - trimStartSec));
+            }
           } catch (e) {}
 
+          if (!hasSpeechSignal) {
+            if (localAudioSourceRef.current === srcNode) {
+              localAudioSourceRef.current = null;
+            }
+            if (gen === ttsGeneration.current) {
+              playNextChunk(gen);
+            }
+            return;
+          }
+
           srcNode.onended = () => {
+            clearLocalLineTimers();
             if (localAudioSourceRef.current === srcNode) {
               localAudioSourceRef.current = null;
             }
@@ -1268,12 +1428,31 @@ export default function App() {
           };
 
           setActiveSpeakLineIdx(item.lineIdx);
+          if (item.lineMarks && item.lineMarks.length > 1) {
+            const effDur = playDurationSec ?? Math.max(0.1, audioBuf.duration - trimStartSec);
+            for (let mi = 1; mi < item.lineMarks.length; mi++) {
+              const mark = item.lineMarks[mi];
+              const delayMs = Math.max(0, Math.round(mark.ratio * effDur * 1000));
+              const tid = window.setTimeout(() => {
+                if (gen === ttsGeneration.current && localAudioPlayingRef.current) {
+                  setActiveSpeakLineIdx(mark.lineIdx);
+                }
+              }, delayMs);
+              localLineTimersRef.current.push(tid);
+            }
+          }
+
           localAudioPlayingRef.current = true;
-          srcNode.start(0, trimSec);
+          if (playDurationSec !== undefined) {
+            srcNode.start(0, trimStartSec, playDurationSec);
+          } else {
+            srcNode.start(0, trimStartSec);
+          }
           playAvatarVideo(true);
         })
         .catch((err) => {
           if (gen !== ttsGeneration.current) return;
+          clearLocalLineTimers();
           localAudioActiveRef.current = false;
           localAudioPlayingRef.current = false;
           pauseAvatarVideo();
@@ -1349,7 +1528,12 @@ export default function App() {
 
   const startSpeaking = (text: string, startLineIdx = 0) => {
     if (!text || !text.trim()) return;
-    const chunks = buildTrackedChunks(text, startLineIdx);
+    const activeV = activeVoiceRef.current || voices[selectedVoiceIdx];
+    const isLocalEdge = !!activeV?.localEdgeId;
+
+    const chunks = isLocalEdge
+      ? buildLocalEdgeChunks(text, startLineIdx)
+      : buildTrackedChunks(text, startLineIdx);
     if (!chunks.length) return;
 
     ttsGeneration.current++;
@@ -1364,21 +1548,6 @@ export default function App() {
         window.speechSynthesis.cancel();
       }
     } catch (e) {}
-
-    const activeV = activeVoiceRef.current || voices[selectedVoiceIdx];
-    const isLocalEdge = !!activeV?.localEdgeId;
-
-    // ローカルEdge-TTS時は初回チャンクだけ短めに切り出して初動を高速化
-    if (isLocalEdge && chunks[0].text.length > 36) {
-      const t0 = chunks[0].text;
-      const m = t0.slice(10, 40).match(/[、。,．！？!?]/);
-      const cut = m ? 10 + (m.index ?? 0) + 1 : 28;
-      if (cut > 8 && cut < t0.length - 6) {
-        const head = { text: t0.slice(0, cut).trim(), lineIdx: chunks[0].lineIdx };
-        const tail = { text: t0.slice(cut).trim(), lineIdx: chunks[0].lineIdx };
-        if (head.text && tail.text) chunks.splice(0, 1, head, tail);
-      }
-    }
 
     speechQueue.current = chunks;
     setActiveSpeakLineIdx(chunks[0].lineIdx);
@@ -2286,7 +2455,7 @@ export default function App() {
                           <span style={{ color: "var(--text-primary)", fontWeight: "bold" }}>{resetFeedbackMsg}</span>
                         ) : (
                           <span>
-                            初期値: {curDef.speed.toFixed(1)}x / {curDef.pitch.toFixed(1)}x / {curDef.volume}%
+                            初期値: {curDef.speed.toFixed(2)}x / {curDef.pitch.toFixed(1)}x / {curDef.volume}%
                           </span>
                         )}
                       </div>
