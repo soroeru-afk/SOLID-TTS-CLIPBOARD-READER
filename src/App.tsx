@@ -404,15 +404,54 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const ttsGeneration = useRef(0);
-  const speechQueue = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[] }[]>([]);
-  const currentChunkItem = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[] } | null>(null);
+  const speechQueue = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[]; retryCount?: number }[]>([]);
+  const currentChunkItem = useRef<{ text: string; lineIdx: number; uid?: number; lineMarks?: { lineIdx: number; ratio: number }[]; retryCount?: number } | null>(null);
   const currentChunkCharIndex = useRef<number>(0);
   const chunkUidRef = useRef<number>(0);
+
+  // Web Speech API (Haruka / Ichiro / Google等) 無音停止対策用 Ref
+  const speechUtterTokenRef = useRef<number>(0);
+  const speechStartTimerRef = useRef<number | null>(null);
+  const speechRetryTimerRef = useRef<number | null>(null);
+  const speechPendingSpeakTimerRef = useRef<number | null>(null);
+  const speechPendingStartRef = useRef<boolean>(false);
+
+  const clearSpeechTimers = () => {
+    if (speechStartTimerRef.current !== null) {
+      window.clearTimeout(speechStartTimerRef.current);
+      speechStartTimerRef.current = null;
+    }
+    if (speechRetryTimerRef.current !== null) {
+      window.clearTimeout(speechRetryTimerRef.current);
+      speechRetryTimerRef.current = null;
+    }
+    if (speechPendingSpeakTimerRef.current !== null) {
+      window.clearTimeout(speechPendingSpeakTimerRef.current);
+      speechPendingSpeakTimerRef.current = null;
+    }
+    speechPendingStartRef.current = false;
+  };
+
+  // アイドル状態での不要な speechSynthesis.cancel() と遅延キャンセル誤爆を抑止
+  const cancelSpeechSynthesisIfActive = (): boolean => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return false;
+    const ss = window.speechSynthesis;
+    const isActive = ss.speaking || ss.pending || ss.paused;
+    if (!isActive) return false;
+    speechUtterTokenRef.current++;
+    try {
+      if (ss.paused) ss.resume();
+      ss.cancel();
+    } catch (e) {}
+    return true;
+  };
 
   // 常に最新の発声設定を保持するRef（クロージャや非同期Stateラグによる先祖返りを100%防止）
   const activeVoiceRef = useRef<AppVoice | null>(null);
   const localAudioCtxRef = useRef<AudioContext | null>(null);
   const localAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const localAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const localAudioBlobUrlRef = useRef<string | null>(null);
   const localAudioActiveRef = useRef<boolean>(false);
   const localAudioPlayingRef = useRef<boolean>(false);
   const localAudioCacheRef = useRef<Map<string, Promise<ArrayBuffer>>>(new Map());
@@ -424,6 +463,24 @@ export default function App() {
     localLineTimersRef.current = [];
   };
 
+  const cleanupLocalAudioEl = () => {
+    if (localAudioElRef.current) {
+      try {
+        localAudioElRef.current.onended = null;
+        localAudioElRef.current.onerror = null;
+        localAudioElRef.current.pause();
+        localAudioElRef.current.src = "";
+      } catch (e) {}
+      localAudioElRef.current = null;
+    }
+    if (localAudioBlobUrlRef.current) {
+      try {
+        URL.revokeObjectURL(localAudioBlobUrlRef.current);
+      } catch (e) {}
+      localAudioBlobUrlRef.current = null;
+    }
+  };
+
   const getLocalAudioCtx = () => {
     const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
     if (!Ctx) return null;
@@ -431,6 +488,67 @@ export default function App() {
       localAudioCtxRef.current = new Ctx();
     }
     return localAudioCtxRef.current;
+  };
+
+  const resumeAudioCtxWithTimeout = async (ctx: AudioContext, timeoutMs = 250) => {
+    if (ctx.state !== "suspended") return;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs))
+      ]);
+    } catch (e) {}
+  };
+
+  // AudioContext が suspended のままだった場合用の WAV Blob エンコーダー
+  const audioBufferToWavBlob = (audioBuf: AudioBuffer, startSample: number, endSample: number): Blob => {
+    const numChannels = Math.min(2, Math.max(1, audioBuf.numberOfChannels || 1));
+    const sampleRate = audioBuf.sampleRate || 24000;
+    const safeStart = Math.max(0, Math.min(startSample, audioBuf.length));
+    const safeEnd = Math.max(safeStart + 1, Math.min(endSample, audioBuf.length));
+    const frameCount = safeEnd - safeStart;
+    const bytesPerSample = 2;
+    const blockAlign = numChannels * bytesPerSample;
+    const dataSize = frameCount * blockAlign;
+    const buffer = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset: number, str: string) => {
+      for (let i = 0; i < str.length; i++) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataSize, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * blockAlign, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataSize, true);
+
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < numChannels; ch++) {
+      channels.push(audioBuf.getChannelData(ch));
+    }
+
+    let offset = 44;
+    for (let i = 0; i < frameCount; i++) {
+      const idx = safeStart + i;
+      for (let ch = 0; ch < numChannels; ch++) {
+        const sample = Math.max(-1, Math.min(1, channels[ch][idx] || 0));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+        offset += 2;
+      }
+    }
+
+    return new Blob([buffer], { type: "audio/wav" });
   };
 
   const stopLocalEdgeAudio = () => {
@@ -445,8 +563,29 @@ export default function App() {
       } catch (e) {}
       localAudioSourceRef.current = null;
     }
+    cleanupLocalAudioEl();
     localAudioCacheRef.current.clear();
   };
+
+  // 操作ジェスチャー（pointerdown / keydown / touchstart）での AudioContext 事前解除
+  useEffect(() => {
+    const unlockAudio = () => {
+      const ctx = getLocalAudioCtx();
+      if (ctx && ctx.state === "suspended") {
+        try {
+          ctx.resume().catch(() => {});
+        } catch (e) {}
+      }
+    };
+    window.addEventListener("pointerdown", unlockAudio, { passive: true });
+    window.addEventListener("keydown", unlockAudio, { passive: true });
+    window.addEventListener("touchstart", unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio);
+      window.removeEventListener("keydown", unlockAudio);
+      window.removeEventListener("touchstart", unlockAudio);
+    };
+  }, []);
 
   const fetchLocalEdgeTtsBuf = async (text: string, voiceId: string, rateVal: number, pitchVal: number): Promise<ArrayBuffer> => {
     const ratePct = Math.max(-50, Math.min(100, Math.round((rateVal - 1.0) * 100)));
@@ -685,6 +824,7 @@ export default function App() {
   // スロット切り替え（動画・音声・速度を完全同期 ＆ シームレス・バトンタッチ）
   const switchCharacterSlot = async (idx: number) => {
     const isSpeakingNow = status === "再生中" && !isPaused;
+    let didCancelNative = false;
 
     if (isSpeakingNow) {
       // 1. 現在発声中のチャンクの未読部分をキュー先頭に復元
@@ -701,8 +841,9 @@ export default function App() {
 
       // 音声を瞬時カット
       ttsGeneration.current++;
+      clearSpeechTimers();
       stopLocalEdgeAudio();
-      window.speechSynthesis.cancel();
+      didCancelNative = cancelSpeechSynthesisIfActive();
     } else {
       pauseAvatarVideo();
     }
@@ -773,11 +914,21 @@ export default function App() {
     // 4. シームレス・バトンタッチ再開（再生中だった場合）
     if (isSpeakingNow && speechQueue.current.length > 0) {
       setStatus("再生中");
-      playAvatarVideo();
       const gen = ttsGeneration.current;
-      setTimeout(() => {
+      if (nextVoice?.localEdgeId) {
+        pauseAvatarVideo();
         playNextChunk(gen);
-      }, 50);
+      } else {
+        playAvatarVideo();
+        speechPendingStartRef.current = true;
+        speechPendingSpeakTimerRef.current = window.setTimeout(() => {
+          speechPendingSpeakTimerRef.current = null;
+          speechPendingStartRef.current = false;
+          if (gen === ttsGeneration.current) {
+            playNextChunk(gen);
+          }
+        }, didCancelNative ? 70 : 40);
+      }
     }
   };
 
@@ -999,9 +1150,9 @@ export default function App() {
       return () => {
         clearTimeout(t1);
         clearTimeout(t2);
-        try {
-          window.speechSynthesis.cancel();
-        } catch (e) {}
+        clearSpeechTimers();
+        stopLocalEdgeAudio();
+        cancelSpeechSynthesisIfActive();
         pauseAvatarVideo();
       };
     }
@@ -1102,6 +1253,34 @@ export default function App() {
     }, 2000);
   };
 
+  // 読み上げ専用の数字連結（画面表示・保存テキストの 1,569円 は変更せず、音声側だけ 1569円 等へ変換）
+  const normalizeNumbersForSpeech = (input: string): string => {
+    if (!input) return input;
+    return input.replace(
+      /(?<![0-9０-９.．])([0-9０-９]{1,3}(?:[,，][0-9０-９]{3})+)(?![0-9０-９])/g,
+      (match) => match.replace(/[,，]/g, "")
+    );
+  };
+
+  // 読点・句点分割時に3桁区切り数字内のカンマ（半角・全角）を区切り文字として扱わない
+  const findProtectedPunctIndex = (slice: string): number => {
+    const regex = /[、。,．！？!?，]/g;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(slice)) !== null) {
+      const ch = m[0];
+      const idx = m.index;
+      if (ch === "," || ch === "，") {
+        const prev = idx > 0 ? slice[idx - 1] : "";
+        const rest = slice.slice(idx + 1);
+        if (/[0-9０-９]/.test(prev) && /^[0-9０-９]{3}(?![0-9０-９])/.test(rest)) {
+          continue;
+        }
+      }
+      return idx;
+    }
+    return -1;
+  };
+
   // Text chunking for Web Speech API stability (with line index tracking)
   const splitLineIntoChunks = (lineText: string, maxLen = 140): string[] => {
     const sentences = lineText.split(/(?<=[。！？])/);
@@ -1130,7 +1309,8 @@ export default function App() {
     for (let i = safeStart; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (!trimmed) continue;
-      const lineChunks = splitLineIntoChunks(trimmed);
+      const speechLine = normalizeNumbersForSpeech(trimmed);
+      const lineChunks = splitLineIntoChunks(speechLine);
       for (const c of lineChunks) {
         result.push({ text: c, lineIdx: i });
       }
@@ -1149,7 +1329,7 @@ export default function App() {
     for (let i = safeStart; i < rawLines.length; i++) {
       const trimmed = rawLines[i].trim();
       if (trimmed) {
-        pendingLines.push({ text: trimmed, lineIdx: i });
+        pendingLines.push({ text: normalizeNumbersForSpeech(trimmed), lineIdx: i });
       }
     }
     if (!pendingLines.length) return [];
@@ -1159,8 +1339,8 @@ export default function App() {
     // 1つ目のチャンク：約35文字以内で即座に発声開始
     const first = pendingLines[0];
     if (first.text.length > 36) {
-      const m = first.text.slice(10, 40).match(/[、。,．！？!?]/);
-      const cut = m ? 10 + (m.index ?? 0) + 1 : 28;
+      const punctOffset = findProtectedPunctIndex(first.text.slice(10, 40));
+      const cut = punctOffset >= 0 ? 10 + punctOffset + 1 : 28;
       if (cut > 8 && cut < first.text.length - 6) {
         const headText = first.text.slice(0, cut).trim();
         const tailText = first.text.slice(cut).trim();
@@ -1264,7 +1444,13 @@ export default function App() {
   useEffect(() => {
     const watcher = setInterval(() => {
       if (status === "再生中" && !isPaused) {
-        if (!window.speechSynthesis.speaking && !localAudioActiveRef.current && !speechQueue.current.length) {
+        const isNativeBusy =
+          window.speechSynthesis.speaking ||
+          window.speechSynthesis.pending ||
+          speechPendingStartRef.current ||
+          speechStartTimerRef.current !== null ||
+          speechRetryTimerRef.current !== null;
+        if (!isNativeBusy && !localAudioActiveRef.current && !speechQueue.current.length && !currentChunkItem.current) {
           setStatus("待機中");
           setActiveSpeakLineIdx(null);
           pauseAvatarVideo();
@@ -1291,6 +1477,7 @@ export default function App() {
   const playNextChunk = (gen: number) => {
     if (gen !== ttsGeneration.current) return;
     if (!speechQueue.current.length) {
+      clearSpeechTimers();
       localAudioActiveRef.current = false;
       localAudioPlayingRef.current = false;
       currentChunkItem.current = null;
@@ -1301,9 +1488,11 @@ export default function App() {
       return;
     }
     const item = speechQueue.current.shift()!;
-    currentChunkItem.current = item;
+    const speechText = normalizeNumbersForSpeech(item.text);
+    const normalizedItem = speechText === item.text ? item : { ...item, text: speechText };
+    currentChunkItem.current = normalizedItem;
     currentChunkCharIndex.current = 0;
-    setActiveSpeakLineIdx(item.lineIdx);
+    setActiveSpeakLineIdx(normalizedItem.lineIdx);
 
     // 常に最新のアクティブ設定（Ref）を参照！クロージャやState更新ラグの影響を一切受けず、最後まで確実に維持！
     const selectedVoice = activeVoiceRef.current || voices[selectedVoiceIdx];
@@ -1317,64 +1506,145 @@ export default function App() {
 
       const ctx = getLocalAudioCtx();
       if (ctx && ctx.state === "suspended") {
-        try { ctx.resume(); } catch (e) {}
+        try { ctx.resume().catch(() => {}); } catch (e) {}
       }
 
       const makeCacheKey = (c: { text: string; uid?: number }) =>
-        `${gen}:${localVoiceId}:${rateVal}:${pitchVal}:${c.uid ?? "x"}:${c.text}`;
+        `${gen}:${localVoiceId}:${rateVal}:${pitchVal}:${c.uid ?? "x"}:${normalizeNumbersForSpeech(c.text)}`;
 
-      const cacheKey = makeCacheKey(item);
+      const cacheKey = makeCacheKey(normalizedItem);
       const bufPromise = localAudioCacheRef.current.has(cacheKey)
         ? localAudioCacheRef.current.get(cacheKey)!
-        : fetchLocalEdgeTtsBuf(item.text, localVoiceId, rateVal, pitchVal);
+        : fetchLocalEdgeTtsBuf(normalizedItem.text, localVoiceId, rateVal, pitchVal);
       localAudioCacheRef.current.delete(cacheKey);
 
       // 次の3チャンクまで並列プリフェッチして通信待ちの無音を解消
       const PREFETCH_AHEAD = 3;
       const prefetchTargets = speechQueue.current.slice(0, PREFETCH_AHEAD);
       for (const nextItem of prefetchTargets) {
+        const nextSpeechText = normalizeNumbersForSpeech(nextItem.text);
         const nextKey = makeCacheKey(nextItem);
         if (!localAudioCacheRef.current.has(nextKey)) {
-          const pNext = fetchLocalEdgeTtsBuf(nextItem.text, localVoiceId, rateVal, pitchVal);
+          const pNext = fetchLocalEdgeTtsBuf(nextSpeechText, localVoiceId, rateVal, pitchVal);
           pNext.catch(() => {});
           localAudioCacheRef.current.set(nextKey, pNext);
         }
       }
+
+      const playLocalBlobAudio = (blob: Blob, effDurSec: number) => {
+        if (gen !== ttsGeneration.current) return;
+        clearLocalLineTimers();
+        if (localAudioSourceRef.current) {
+          try {
+            localAudioSourceRef.current.onended = null;
+            localAudioSourceRef.current.stop();
+            localAudioSourceRef.current.disconnect();
+          } catch (e) {}
+          localAudioSourceRef.current = null;
+        }
+        cleanupLocalAudioEl();
+
+        const blobUrl = URL.createObjectURL(blob);
+        const audioEl = new Audio(blobUrl);
+        audioEl.volume = volVal;
+        localAudioElRef.current = audioEl;
+        localAudioBlobUrlRef.current = blobUrl;
+
+        const scheduleLineMarks = () => {
+          clearLocalLineTimers();
+          if (normalizedItem.lineMarks && normalizedItem.lineMarks.length > 1) {
+            const actualDur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : effDurSec;
+            for (let mi = 1; mi < normalizedItem.lineMarks.length; mi++) {
+              const mark = normalizedItem.lineMarks[mi];
+              const delayMs = Math.max(0, Math.round(mark.ratio * actualDur * 1000));
+              const tid = window.setTimeout(() => {
+                if (gen === ttsGeneration.current && localAudioPlayingRef.current) {
+                  setActiveSpeakLineIdx(mark.lineIdx);
+                }
+              }, delayMs);
+              localLineTimersRef.current.push(tid);
+            }
+          }
+        };
+
+        audioEl.onended = () => {
+          clearLocalLineTimers();
+          if (localAudioElRef.current === audioEl) {
+            cleanupLocalAudioEl();
+          } else {
+            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+          }
+          if (gen === ttsGeneration.current) {
+            playNextChunk(gen);
+          }
+        };
+
+        audioEl.onerror = () => {
+          clearLocalLineTimers();
+          if (localAudioElRef.current === audioEl) {
+            cleanupLocalAudioEl();
+          } else {
+            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+          }
+          if (gen === ttsGeneration.current) {
+            playNextChunk(gen);
+          }
+        };
+
+        setActiveSpeakLineIdx(normalizedItem.lineIdx);
+        localAudioPlayingRef.current = true;
+        scheduleLineMarks();
+        playAvatarVideo(true);
+
+        audioEl.play().catch((err) => {
+          if (gen !== ttsGeneration.current) return;
+          clearLocalLineTimers();
+          if (localAudioElRef.current === audioEl) {
+            cleanupLocalAudioEl();
+          }
+          if (err && err.name === "NotAllowedError") {
+            localAudioActiveRef.current = false;
+            localAudioPlayingRef.current = false;
+            pauseAvatarVideo();
+            setStatus("ブラウザ制限(別窓推奨)");
+            setActiveSpeakLineIdx(null);
+            return;
+          }
+          playNextChunk(gen);
+        });
+      };
 
       bufPromise
         .then(async (arrBuf) => {
           if (gen !== ttsGeneration.current) return;
           const actx = getLocalAudioCtx();
           if (!actx) {
-            playNextChunk(gen);
+            playLocalBlobAudio(new Blob([arrBuf], { type: "audio/mpeg" }), Math.max(0.5, normalizedItem.text.length * 0.12));
             return;
           }
           if (actx.state === "suspended") {
-            try { await actx.resume(); } catch (e) {}
+            await resumeAudioCtxWithTimeout(actx, 250);
           }
-          if (gen !== ttsGeneration.current) return;
-          const audioBuf = await actx.decodeAudioData(arrBuf.slice(0));
           if (gen !== ttsGeneration.current) return;
 
-          clearLocalLineTimers();
-          if (localAudioSourceRef.current) {
-            try {
-              localAudioSourceRef.current.onended = null;
-              localAudioSourceRef.current.stop();
-              localAudioSourceRef.current.disconnect();
-            } catch (e) {}
+          let audioBuf: AudioBuffer | null = null;
+          try {
+            audioBuf = await actx.decodeAudioData(arrBuf.slice(0));
+          } catch (e) {
+            audioBuf = null;
           }
-          const srcNode = actx.createBufferSource();
-          srcNode.buffer = audioBuf;
-          const gainNode = actx.createGain();
-          gainNode.gain.value = volVal;
-          srcNode.connect(gainNode);
-          gainNode.connect(actx.destination);
-          localAudioSourceRef.current = srcNode;
+          if (gen !== ttsGeneration.current) return;
+
+          if (!audioBuf) {
+            playLocalBlobAudio(new Blob([arrBuf], { type: "audio/mpeg" }), Math.max(0.5, normalizedItem.text.length * 0.12));
+            return;
+          }
 
           // MP3先頭・末尾の両方の無音余白（先頭約0.08s・末尾約0.45s）を波形から自動カット
           let trimStartSec = 0;
           let playDurationSec: number | undefined = undefined;
+          let trimStartSample = 0;
+          let trimEndSample = audioBuf.length;
           let hasSpeechSignal = true;
           try {
             const ch0 = audioBuf.getChannelData(0);
@@ -1404,18 +1674,42 @@ export default function App() {
               trimStartSec = Math.max(0, firstIdx / sr - 0.015);
               const trimEndSec = Math.min(totalDur, (lastIdx + 1) / sr + 0.04);
               playDurationSec = Math.max(0.03, Math.min(totalDur - trimStartSec, trimEndSec - trimStartSec));
+              trimStartSample = Math.max(0, Math.floor(trimStartSec * sr));
+              trimEndSample = Math.min(totalSamples, Math.ceil((trimStartSec + playDurationSec) * sr));
             }
           } catch (e) {}
 
           if (!hasSpeechSignal) {
-            if (localAudioSourceRef.current === srcNode) {
-              localAudioSourceRef.current = null;
-            }
             if (gen === ttsGeneration.current) {
               playNextChunk(gen);
             }
             return;
           }
+
+          // ページ遷移直後等で AudioContext が suspended のままだった場合は WAV Blob 化して HTMLAudioElement で再生
+          if (actx.state !== "running") {
+            const wavBlob = audioBufferToWavBlob(audioBuf, trimStartSample, trimEndSample);
+            const effDur = playDurationSec ?? Math.max(0.1, audioBuf.duration - trimStartSec);
+            playLocalBlobAudio(wavBlob, effDur);
+            return;
+          }
+
+          clearLocalLineTimers();
+          cleanupLocalAudioEl();
+          if (localAudioSourceRef.current) {
+            try {
+              localAudioSourceRef.current.onended = null;
+              localAudioSourceRef.current.stop();
+              localAudioSourceRef.current.disconnect();
+            } catch (e) {}
+          }
+          const srcNode = actx.createBufferSource();
+          srcNode.buffer = audioBuf;
+          const gainNode = actx.createGain();
+          gainNode.gain.value = volVal;
+          srcNode.connect(gainNode);
+          gainNode.connect(actx.destination);
+          localAudioSourceRef.current = srcNode;
 
           srcNode.onended = () => {
             clearLocalLineTimers();
@@ -1427,11 +1721,11 @@ export default function App() {
             }
           };
 
-          setActiveSpeakLineIdx(item.lineIdx);
-          if (item.lineMarks && item.lineMarks.length > 1) {
+          setActiveSpeakLineIdx(normalizedItem.lineIdx);
+          if (normalizedItem.lineMarks && normalizedItem.lineMarks.length > 1) {
             const effDur = playDurationSec ?? Math.max(0.1, audioBuf.duration - trimStartSec);
-            for (let mi = 1; mi < item.lineMarks.length; mi++) {
-              const mark = item.lineMarks[mi];
+            for (let mi = 1; mi < normalizedItem.lineMarks.length; mi++) {
+              const mark = normalizedItem.lineMarks[mi];
               const delayMs = Math.max(0, Math.round(mark.ratio * effDur * 1000));
               const tid = window.setTimeout(() => {
                 if (gen === ttsGeneration.current && localAudioPlayingRef.current) {
@@ -1472,7 +1766,61 @@ export default function App() {
       return;
     }
 
-    const utter = new SpeechSynthesisUtterance(item.text);
+    // ── window.speechSynthesis（Haruka / Ichiro / Google音声 等） ──
+    if (speechStartTimerRef.current !== null) {
+      window.clearTimeout(speechStartTimerRef.current);
+      speechStartTimerRef.current = null;
+    }
+
+    const isGoogleVoice = /google/i.test(selectedVoice?.name || "");
+    const startGraceMs = isGoogleVoice ? 3500 : 3000;
+    const utterToken = ++speechUtterTokenRef.current;
+    let hasStarted = false;
+    let settled = false;
+
+    const clearLocalStartTimer = () => {
+      if (speechStartTimerRef.current !== null) {
+        window.clearTimeout(speechStartTimerRef.current);
+        speechStartTimerRef.current = null;
+      }
+    };
+
+    const recoverOrFallback = (_reason: string) => {
+      if (settled) return;
+      if (gen !== ttsGeneration.current || utterToken !== speechUtterTokenRef.current) return;
+      settled = true;
+      clearLocalStartTimer();
+      cancelSpeechSynthesisIfActive();
+      const retries = normalizedItem.retryCount ?? 0;
+      if (retries < 2) {
+        speechQueue.current.unshift({
+          ...normalizedItem,
+          retryCount: retries + 1
+        });
+        currentChunkItem.current = null;
+        currentChunkCharIndex.current = 0;
+        speechPendingStartRef.current = true;
+        speechRetryTimerRef.current = window.setTimeout(() => {
+          speechRetryTimerRef.current = null;
+          speechPendingStartRef.current = false;
+          if (gen === ttsGeneration.current) {
+            playNextChunk(gen);
+          }
+        }, 120);
+      } else {
+        currentChunkItem.current = null;
+        currentChunkCharIndex.current = 0;
+        playNextChunk(gen);
+      }
+    };
+
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch (e) {}
+
+    const utter = new SpeechSynthesisUtterance(normalizedItem.text);
     if (selectedVoice?.nativeVoice) {
       utter.voice = selectedVoice.nativeVoice;
       utter.lang = selectedVoice.lang || "ja-JP";
@@ -1485,44 +1833,56 @@ export default function App() {
 
     // 単語/文字境界を記録して一時停止時の即時再開位置を追跡
     utter.onboundary = (e) => {
+      if (gen !== ttsGeneration.current || utterToken !== speechUtterTokenRef.current) return;
       if (e.charIndex !== undefined && e.charIndex > 0) {
         currentChunkCharIndex.current = e.charIndex;
       }
     };
 
     utter.onstart = () => {
-      if (gen === ttsGeneration.current) {
-        setActiveSpeakLineIdx(item.lineIdx);
-        playAvatarVideo(); // 発声開始で動画再生！
-      }
+      if (settled || gen !== ttsGeneration.current || utterToken !== speechUtterTokenRef.current) return;
+      hasStarted = true;
+      clearLocalStartTimer();
+      setActiveSpeakLineIdx(normalizedItem.lineIdx);
+      playAvatarVideo(); // 発声開始で動画再生！
     };
 
     utter.onend = () => {
-      if (gen === ttsGeneration.current) {
-        playNextChunk(gen);
-      }
+      if (settled || gen !== ttsGeneration.current || utterToken !== speechUtterTokenRef.current) return;
+      settled = true;
+      clearLocalStartTimer();
+      playNextChunk(gen);
     };
 
     utter.onerror = (e: SpeechSynthesisErrorEvent) => {
+      if (settled || gen !== ttsGeneration.current || utterToken !== speechUtterTokenRef.current) return;
       console.warn("TTS Error:", e.error);
       if (e.error === "canceled" || e.error === "interrupted") {
         return;
       }
       if (e.error === "not-allowed") {
+        settled = true;
+        clearLocalStartTimer();
         setStatus("ブラウザ制限(別窓推奨)");
         setActiveSpeakLineIdx(null);
         pauseAvatarVideo();
         return;
       }
-      if (gen === ttsGeneration.current) {
-        playNextChunk(gen);
-      }
+      recoverOrFallback(e.error || "synthesis-error");
     };
+
+    speechStartTimerRef.current = window.setTimeout(() => {
+      speechStartTimerRef.current = null;
+      if (!hasStarted && !settled) {
+        recoverOrFallback("start-timeout");
+      }
+    }, startGraceMs);
 
     try {
       window.speechSynthesis.speak(utter);
     } catch (err) {
       console.error("SpeechSynthesis speak exception:", err);
+      recoverOrFallback("speak-exception");
     }
   };
 
@@ -1539,15 +1899,9 @@ export default function App() {
     ttsGeneration.current++;
     const gen = ttsGeneration.current;
 
+    clearSpeechTimers();
     stopLocalEdgeAudio();
-    try {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        if (window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
-        }
-        window.speechSynthesis.cancel();
-      }
-    } catch (e) {}
+    const didCancelNative = cancelSpeechSynthesisIfActive();
 
     speechQueue.current = chunks;
     setActiveSpeakLineIdx(chunks[0].lineIdx);
@@ -1560,14 +1914,18 @@ export default function App() {
     } else {
       // 発声開始と同時に動画再生始動！
       playAvatarVideo();
-      setTimeout(() => {
+      speechPendingStartRef.current = true;
+      speechPendingSpeakTimerRef.current = window.setTimeout(() => {
+        speechPendingSpeakTimerRef.current = null;
+        speechPendingStartRef.current = false;
+        if (gen !== ttsGeneration.current) return;
         try {
           if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.paused) {
             window.speechSynthesis.resume();
           }
         } catch (e) {}
         playNextChunk(gen);
-      }, 50);
+      }, didCancelNative ? 70 : 20);
     }
   };
 
@@ -1578,8 +1936,9 @@ export default function App() {
       setIsExtractingUrl(false);
     }
     ttsGeneration.current++;
+    clearSpeechTimers();
     stopLocalEdgeAudio();
-    window.speechSynthesis.cancel();
+    cancelSpeechSynthesisIfActive();
     speechQueue.current = [];
     currentChunkItem.current = null;
     currentChunkCharIndex.current = 0;
@@ -1602,8 +1961,23 @@ export default function App() {
 
       ttsGeneration.current++;
       const gen = ttsGeneration.current;
-      if (activeV?.localEdgeId) playNextChunk(gen);
-      else setTimeout(() => playNextChunk(gen), 40);
+      clearSpeechTimers();
+      if (activeV?.localEdgeId) {
+        playNextChunk(gen);
+      } else {
+        speechPendingStartRef.current = true;
+        speechPendingSpeakTimerRef.current = window.setTimeout(() => {
+          speechPendingSpeakTimerRef.current = null;
+          speechPendingStartRef.current = false;
+          if (gen !== ttsGeneration.current) return;
+          try {
+            if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.paused) {
+              window.speechSynthesis.resume();
+            }
+          } catch (e) {}
+          playNextChunk(gen);
+        }, 40);
+      }
     } else {
       // ── 一時停止（0ms 即時消音＆即時動画停止） ──
       pauseAvatarVideo();
@@ -1624,10 +1998,49 @@ export default function App() {
 
       // 世代を進めてコールバックを即時遮断し、cancel() で音声を瞬時にカット
       ttsGeneration.current++;
+      clearSpeechTimers();
       stopLocalEdgeAudio();
-      window.speechSynthesis.cancel();
+      cancelSpeechSynthesisIfActive();
     }
   };
+
+  // スペースキーで読み上げの一時停止 / 再開を切り替え（テキスト入力欄・選択肢操作中は除外）
+  const togglePauseRef = useRef<() => void>(() => {});
+  const playbackStatusRef = useRef<string>(status);
+  togglePauseRef.current = togglePause;
+  useEffect(() => {
+    playbackStatusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    const handleSpaceKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" && e.key !== " ") return;
+      if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const curStatus = playbackStatusRef.current;
+      if (curStatus !== "再生中" && curStatus !== "一時停止中") return;
+
+      const active = (document.activeElement || e.target) as HTMLElement | null;
+      if (active) {
+        const tag = active.tagName;
+        if (tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) return;
+        if (tag === "INPUT") {
+          const inputType = ((active as HTMLInputElement).type || "text").toLowerCase();
+          if (inputType !== "range" && inputType !== "checkbox" && inputType !== "radio" && inputType !== "button") {
+            return;
+          }
+        }
+      }
+
+      e.preventDefault();
+      togglePauseRef.current();
+    };
+
+    window.addEventListener("keydown", handleSpaceKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener("keydown", handleSpaceKeyDown, { capture: true });
+    };
+  }, []);
 
   // 動画クリックで一時停止 / 再開（カオルさまご要望機能）
   const handleVideoClick = () => {
